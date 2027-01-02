@@ -35,7 +35,12 @@ GitHub Actions (stündlich)  ──►  Scraper (Python)  ──►  data/segelm
 6. **Settings → Actions → General → Workflow permissions**: *Read and write permissions* → Save.
 7. **Actions → Segelflugmarkt-Suche → Run workflow**, um den ersten Lauf sofort zu starten.
 
-Danach läuft die Suche von 6 bis 23 Uhr stündlich, nachts alle 3 Stunden.
+Danach läuft die Suche rund um die Uhr etwa stündlich: Jeder Lauf startet nach einer Wartezeit den nächsten.
+Dafür einmalig unter **Settings → Environments → New environment** die Umgebung `stundentakt` anlegen und
+**Wait timer** auf 57 Minuten stellen (ohne Wartezeit liefe die Suche ununterbrochen). Der Zeitplan in
+`.github/workflows/suche.yml` ist nur die Reserve, falls die Kette abreißt.
+
+**Anhalten:** Actions → Segelflugmarkt-Suche → „…“ → Disable workflow.
 
 ## Anruf bei „Bruch“
 

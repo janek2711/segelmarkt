@@ -2,7 +2,8 @@ name: Segelflugmarkt-Suche
 
 on:
   schedule:
-    # stündlich zwischen 6 und 23 Uhr (UTC+1), nachts alle 3 Stunden
+    # Nur Reserve: Den Stundentakt macht der Job "naechster_lauf" unten, weil GitHub
+    # zeitgesteuerte Läufe oft auslässt. Der Zeitplan startet die Kette neu, falls sie abreißt.
     - cron: "23 5-22 * * *"
     - cron: "23 1,4 * * *"
   workflow_dispatch:      # manuell starten über "Run workflow"
@@ -15,16 +16,17 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: suche
-  cancel-in-progress: false
-
 jobs:
   suche:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    concurrency:            # nie zwei Suchen gleichzeitig
+      group: suche
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main         # immer der neueste Datenstand, auch wenn der Lauf gewartet hat
 
       - uses: actions/setup-python@v5
         with:
@@ -49,3 +51,48 @@ jobs:
           git add data/segelmarkt.db docs/data.json
           git diff --cached --quiet || git commit -m "Suchlauf $(date -u +'%Y-%m-%d %H:%M') UTC"
           git push
+
+  # Startet nach der Wartezeit der Umgebung "stundentakt" den nächsten Lauf.
+  # Wartezeit ändern: Settings → Environments → stundentakt → Wait timer (das Warten belegt keinen Rechner).
+  naechster_lauf:
+    needs: suche
+    if: ${{ !cancelled() }}   # auch nach einer fehlgeschlagenen Suche weitermachen
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: stundentakt
+      deployment: false
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Nächsten Lauf starten
+        run: |
+          # Notbremse: ohne eingestellte Wartezeit würde die Suche ununterbrochen laufen
+          ende=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" \
+                 --jq '[.jobs[] | select(.name == "suche") | .completed_at][0]')
+          gewartet=$(( ($(date +%s) - $(date -d "$ende" +%s)) / 60 ))
+          echo "Gewartet: $gewartet Minuten"
+          if [ "$gewartet" -lt 20 ]; then
+            echo "::error::Wartezeit der Umgebung 'stundentakt' fehlt oder ist unter 20 Minuten."
+            exit 1
+          fi
+          for versuch in 1 2 3 4 5; do
+            # Nur der neueste Lauf setzt die Kette fort, sonst liefen mehrere Ketten nebeneinander
+            if neuere=$(gh run list --workflow suche.yml --limit 30 --json databaseId,status \
+                 --jq "[.[] | select(.databaseId > $GITHUB_RUN_ID and .status != \"completed\")] | length"); then
+              if [ "$neuere" -gt 0 ]; then
+                echo "Ein neuerer Lauf ist schon unterwegs und setzt den Takt fort."
+                exit 0
+              fi
+              if gh workflow run suche.yml --ref main; then
+                echo "Nächster Lauf gestartet."
+                exit 0
+              fi
+            fi
+            sleep $((versuch * 20))
+          done
+          echo "Nächster Lauf konnte nicht gestartet werden; der Zeitplan springt ein."
+          exit 1

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import traceback
 
 from . import alarm, db, notify
@@ -18,6 +19,9 @@ from .sources import flugzeugmarkt, segelflug, soaringmarket
 from .util import Http, clean, load_config, now_iso, price_eur
 
 SOURCES = [segelflug, flugzeugmarkt, soaringmarket]
+
+# Pausen (Sekunden) vor erneuten Versuchen, wenn eine Plattform nicht antwortet
+RETRY_PAUSES = [60, 120]
 
 # notified: 0 = noch nicht, 1 = neu gemeldet, 2 = Alarm gemeldet, 9 = Erstbefuellung (still)
 SILENT = 9
@@ -66,7 +70,8 @@ def is_watched(item: dict, cfg: dict) -> bool:
     return bool(m) and m in watch
 
 
-def run_source(con, http, mod, cfg, args, budget: list[int]) -> None:
+def run_source(con, http, mod, cfg, args, budget: list[int], last_try: bool = True) -> bool:
+    """Eine Plattform durchsuchen. False = nicht erreichbar; protokolliert wird das erst beim letzten Versuch."""
     ts = now_iso()
     name = mod.NAME
     terms = cfg["alarm_begriffe"]
@@ -74,15 +79,19 @@ def run_source(con, http, mod, cfg, args, budget: list[int]) -> None:
     try:
         items = mod.list_items(http, cfg)
     except Exception as e:  # Plattform nicht erreichbar oder Layout geaendert
-        traceback.print_exc()
-        db.log_run(con, ts, name, False, error=f"{type(e).__name__}: {e}"[:500])
-        con.commit()
-        return
+        if last_try:
+            traceback.print_exc()
+            db.log_run(con, ts, name, False, error=f"{type(e).__name__}: {e}"[:500])
+            con.commit()
+        else:
+            print(f"  nicht erreichbar, neuer Versuch folgt: {type(e).__name__}")
+        return False
     if not items:
-        db.log_run(con, ts, name, False, error="0 Inserate gefunden – Seitenlayout geändert?")
-        con.commit()
+        if last_try:
+            db.log_run(con, ts, name, False, error="0 Inserate gefunden – Seitenlayout geändert?")
+            con.commit()
         print("  WARNUNG: keine Inserate gefunden")
-        return
+        return False
 
     seeding = db.source_count(con, name) == 0
     new = changed = push_fail = 0
@@ -204,6 +213,7 @@ def run_source(con, http, mod, cfg, args, budget: list[int]) -> None:
                 f"• {a.get('muster') or '?'}: {a['title'][:60]} ({a.get('alarm_terms')})" for a in seed_alarms[:15])
         notify.send(f"Segelflugmarkt: {name} eingerichtet", msg, priority=4 if seed_alarms else 2,
                     tags=["white_check_mark"], click=notify.DASHBOARD_URL or None, dry_run=args.dry_run)
+    return True
 
 
 def _days_ago(n: int) -> str:
@@ -243,12 +253,15 @@ def main(argv=None) -> int:
     con = db.connect()
     http = Http(cfg.get("pause_zwischen_abrufen_sekunden", 1.5))
     budget = [args.max_details if args.max_details is not None else cfg.get("max_detailabrufe_pro_lauf", 400)]
-    for mod in SOURCES:
-        if args.only and mod.NAME != args.only:
-            continue
-        if not cfg["quellen"].get(mod.NAME, True):
-            continue
-        run_source(con, http, mod, cfg, args, budget)
+    todo = [m for m in SOURCES if (not args.only or m.NAME == args.only) and cfg["quellen"].get(m.NAME, True)]
+    for pause in [0, *RETRY_PAUSES]:
+        if pause:
+            print(f"\nWarte {pause} s, dann erneut: {', '.join(m.NAME for m in todo)}")
+            time.sleep(pause)
+        last = pause == RETRY_PAUSES[-1]
+        todo = [m for m in todo if not run_source(con, http, m, cfg, args, budget, last_try=last)]
+        if not todo:
+            break
     reclassify_all(con, cfg["alarm_begriffe"])
     if not args.no_export:
         export(con)
